@@ -171,8 +171,11 @@ impl Rns {
     }
 }
 
+/// The key mask of a key's seed: ChaCha20 keyed by the seed, on the stream named by the
+/// ASCII bytes "key mask" read big-endian (spelled here apart from the library's constant).
 pub fn expand_key_mask(ctx: &PackCtx, seed: [u8; 32]) -> Rns {
     let mut rng = ChaCha20Rng::from_seed(seed);
+    rng.set_stream(0x6b65_7920_6d61_736b);
     let mut q = vec![0u64; ctx.d];
     let mut p = vec![0u64; ctx.d];
     expand_uniform(&mut rng, ctx.lq.q, &mut q);
