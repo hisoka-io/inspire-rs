@@ -942,17 +942,108 @@ pub fn packing_offline(
     a_ct_tilde: &[Poly],
     ctx: &NttContext,
 ) -> PrecompInsPIR {
-    let a_ct_ntt: Vec<Poly> = a_ct_tilde
+    #[cfg(feature = "coeff-rotation-sums")]
+    let r_all = rotation_sums_coeff(pack_params, a_ct_tilde, ctx);
+    #[cfg(not(feature = "coeff-rotation-sums"))]
+    let r_all = {
+        let a_ct_ntt: Vec<Poly> = a_ct_tilde
+            .iter()
+            .map(|a| {
+                let mut a_ntt = a.clone();
+                a_ntt.to_ntt(ctx);
+                a_ntt
+            })
+            .collect();
+        rotation_sums(pack_params, &a_ct_ntt, ctx)
+    };
+    fold_rotations_backward(pack_params, packing_key, r_all, ctx)
+}
+
+/// Accumulate monomial products as signed coefficient rotations modulo each limb.
+/// Each sum is transformed once, with the same output as [`rotation_sums_ntt`].
+#[cfg_attr(not(feature = "coeff-rotation-sums"), allow(dead_code))]
+pub(super) fn rotation_sums_coeff(
+    pack_params: &PackParams,
+    inputs: &[Poly],
+    ctx: &NttContext,
+) -> Vec<Poly> {
+    let n = pack_params.ring_dim;
+    let moduli = &pack_params.moduli;
+    let gen_pows = &pack_params.gen_pows;
+
+    // Coefficient-domain views; inputs already in that domain are borrowed.
+    let coeff_inputs: Vec<std::borrow::Cow<'_, Poly>> = inputs
         .iter()
-        .map(|a| {
-            let mut a_ntt = a.clone();
-            a_ntt.to_ntt(ctx);
-            a_ntt
+        .map(|p| {
+            if p.is_ntt() {
+                std::borrow::Cow::Owned(p.from_ntt_new(ctx))
+            } else {
+                std::borrow::Cow::Borrowed(p)
+            }
         })
         .collect();
 
-    let r_all = rotation_sums(pack_params, &a_ct_ntt, ctx);
-    fold_rotations_backward(pack_params, packing_key, r_all, ctx)
+    use crate::par_prelude::*;
+    (0..pack_params.num_to_pack)
+        .into_par_iter()
+        .map(|i| {
+            let step = gen_pows[(n - i) % n];
+            let mut acc = vec![0u64; n * moduli.len()];
+            for (m, &q) in moduli.iter().enumerate() {
+                let out = &mut acc[m * n..(m + 1) * n];
+                for (j, input) in coeff_inputs.iter().enumerate() {
+                    let index = (j * step) % (2 * n);
+                    // index >= n has wrapped past X^n = -1.
+                    let (shift, negate) = if index < n {
+                        (index, false)
+                    } else {
+                        (index - n, true)
+                    };
+                    add_negacyclic_shift(out, input.coeffs_modulus(m), shift, negate, q);
+                }
+            }
+            // `acc` holds residues concatenated by limb.
+            let mut r = Poly::from_crt_coeffs(acc, moduli);
+            r.scalar_mul_assign(pack_params.mod_inv_gamma);
+            r.to_ntt(ctx);
+            let table = pack_params.get_automorph_table(gen_pows[i]);
+            apply_automorphism_ntt(&r, table)
+        })
+        .collect()
+}
+
+/// `out += (+/-) X^shift * a` in `Z_q[X]/(X^n + 1)`, inputs in `[0, q)`.
+#[cfg_attr(not(feature = "coeff-rotation-sums"), allow(dead_code))]
+fn add_negacyclic_shift(out: &mut [u64], a: &[u64], shift: usize, negate: bool, q: u64) {
+    let n = a.len();
+    // a[k] lands at k + shift; the top `shift` coefficients wrap and flip sign.
+    let (low, high) = a.split_at(n - shift);
+    let (out_wrapped, out_shifted) = out.split_at_mut(shift);
+    if negate {
+        sub_into(out_shifted, low, q);
+        add_into(out_wrapped, high, q);
+    } else {
+        add_into(out_shifted, low, q);
+        sub_into(out_wrapped, high, q);
+    }
+}
+
+#[cfg_attr(not(feature = "coeff-rotation-sums"), allow(dead_code))]
+fn add_into(out: &mut [u64], a: &[u64], q: u64) {
+    debug_assert!(q < 1 << 63);
+    for (o, &x) in out.iter_mut().zip(a) {
+        let s = *o + x;
+        *o = s.min(s.wrapping_sub(q));
+    }
+}
+
+#[cfg_attr(not(feature = "coeff-rotation-sums"), allow(dead_code))]
+fn sub_into(out: &mut [u64], a: &[u64], q: u64) {
+    debug_assert!(q < 1 << 63);
+    for (o, &x) in out.iter_mut().zip(a) {
+        let s = *o + (q - x);
+        *o = s.min(s.wrapping_sub(q));
+    }
 }
 
 /// Step 1 of the offline phase, NTT form in and out:
@@ -966,6 +1057,15 @@ pub(super) fn rotation_sums(
     inputs_ntt: &[Poly],
     ctx: &NttContext,
 ) -> Vec<Poly> {
+    #[cfg(feature = "coeff-rotation-sums")]
+    return rotation_sums_coeff(pack_params, inputs_ntt, ctx);
+    #[cfg(not(feature = "coeff-rotation-sums"))]
+    rotation_sums_ntt(pack_params, inputs_ntt, ctx)
+}
+
+/// The NTT-domain form of [`rotation_sums`]: gamma^2 pointwise monomial products.
+#[cfg_attr(feature = "coeff-rotation-sums", allow(dead_code))]
+fn rotation_sums_ntt(pack_params: &PackParams, inputs_ntt: &[Poly], ctx: &NttContext) -> Vec<Poly> {
     let n = pack_params.ring_dim;
     let moduli = &pack_params.moduli;
     let gen_pows = &pack_params.gen_pows;
@@ -2512,5 +2612,108 @@ mod tests {
         assert_eq!(precomp.ring_dim, d);
         assert_eq!(precomp.bold_t.len(), num_to_pack - 1);
         assert_eq!(precomp.a_hat.dimension(), d);
+    }
+}
+
+/// The coefficient-domain rotation sums against the NTT-domain form they replace.
+#[cfg(test)]
+mod coeff_rotation_sums_tests {
+    use super::*;
+    use crate::math::DEFAULT_Q;
+    use crate::params::{ParamsLabel, DEFAULT_CRT_MODULI, DEFAULT_Q_2CRT_30BIT};
+    use rand::SeedableRng;
+
+    fn pack_params(ring_dim: usize, moduli: &[u64], gamma: usize) -> (PackParams, NttContext) {
+        let params = InspireParams {
+            ring_dim,
+            q: moduli.iter().product(),
+            crt_moduli: moduli.to_vec(),
+            p: 65537,
+            sigma: 6.4,
+            gadget_base: 1 << 20,
+            query_gadget_len: 3,
+            packing_gadget_len: 3,
+            approximate_packing_gadget: false,
+            params_label: ParamsLabel::Primary,
+        };
+        let pack_params = PackParams::try_new(&params, gamma).expect("legal width");
+        (pack_params, params.ntt_context())
+    }
+
+    #[test]
+    fn coefficient_form_matches_ntt_form_word_for_word() {
+        let mut rng = ChaCha20Rng::seed_from_u64(7);
+        let sets: [&[u64]; 3] = [&[DEFAULT_Q], &DEFAULT_CRT_MODULI, &DEFAULT_Q_2CRT_30BIT];
+        for moduli in sets {
+            for (ring_dim, gamma) in [(256, 2), (256, 16), (2048, 256)] {
+                let (pp, ctx) = pack_params(ring_dim, moduli, gamma);
+                let coeff: Vec<Poly> = (0..gamma)
+                    .map(|_| Poly::random_with_rng_moduli(ring_dim, moduli, &mut rng))
+                    .collect();
+                let ntt: Vec<Poly> = coeff.iter().map(|p| p.to_ntt_new(&ctx)).collect();
+
+                let expected = rotation_sums_ntt(&pp, &ntt, &ctx);
+                // Both input domains: the per-query path passes coefficients, the store NTTs.
+                for inputs in [&coeff, &ntt] {
+                    let got = rotation_sums_coeff(&pp, inputs, &ctx);
+                    assert_eq!(got.len(), expected.len());
+                    for (g, e) in got.iter().zip(&expected) {
+                        assert!(g.is_ntt() && e.is_ntt());
+                        assert_eq!(g.coeffs(), e.coeffs(), "n={ring_dim} gamma={gamma}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn signed_rotation_matches_the_monomial_product_at_the_edges() {
+        let mut rng = ChaCha20Rng::seed_from_u64(13);
+        let n = 256;
+        let (pp, ctx) = pack_params(n, &[DEFAULT_Q], 2);
+        let a = Poly::random_with_rng_moduli(n, &[DEFAULT_Q], &mut rng);
+        let a_ntt = a.to_ntt_new(&ctx);
+        // e = 0, 1, n-1 and their wrapped (negated) twins n, n+1, 2n-1.
+        for index in [0, 1, n - 1, n, n + 1, 2 * n - 1] {
+            let (shift, negate) = if index < n {
+                (index, false)
+            } else {
+                (index - n, true)
+            };
+            let mut out = vec![0u64; n];
+            add_negacyclic_shift(&mut out, a.coeffs(), shift, negate, DEFAULT_Q);
+            let got = Poly::from_crt_coeffs(out, &[DEFAULT_Q]).to_ntt_new(&ctx);
+            let monomial = if negate {
+                &pp.neg_monomials_ntt[shift]
+            } else {
+                &pp.monomials_ntt[shift]
+            };
+            let expected = a_ntt.mul_ntt_domain(monomial, &ctx);
+            assert_eq!(got.coeffs(), expected.coeffs(), "index {index}");
+        }
+    }
+
+    #[test]
+    fn packing_offline_output_is_unchanged() {
+        let mut rng = ChaCha20Rng::seed_from_u64(11);
+        let (pp, ctx) = pack_params(2048, &[DEFAULT_Q], 256);
+        let keys = OfflinePackingKeys::generate(&pp, [0x5a; 32]);
+        let a: Vec<Poly> = (0..256)
+            .map(|_| Poly::random_with_rng_moduli(2048, &[DEFAULT_Q], &mut rng))
+            .collect();
+        let a_ntt: Vec<Poly> = a.iter().map(|p| p.to_ntt_new(&ctx)).collect();
+        let reference =
+            fold_rotations_backward(&pp, &keys, rotation_sums_ntt(&pp, &a_ntt, &ctx), &ctx);
+        let got = packing_offline(&pp, &keys, &a, &ctx);
+        assert_eq!(got.a_hat.coeffs(), reference.a_hat.coeffs());
+        assert_eq!(got.bold_t_ntt.len(), reference.bold_t_ntt.len());
+        for (g, r) in got
+            .bold_t_ntt
+            .iter()
+            .flatten()
+            .zip(reference.bold_t_ntt.iter().flatten())
+        {
+            assert_eq!(g.coeffs(), r.coeffs());
+        }
     }
 }
