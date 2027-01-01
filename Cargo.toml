@@ -101,6 +101,9 @@ parallel = ["dep:rayon"]
 # safe to enable on any target — runtime CPUID gates the dispatch and
 # the scalar path remains for non-x86_64 / pre-IFMA52 hosts.
 simd-packing-offline = []
+# Use signed coefficient rotations for InspiRING offline sums.
+# Off by default. The resulting NTT words are unchanged.
+coeff-rotation-sums = []
 # Spiral-style server-side response mod-switching. Off by default for
 # backward compatibility; downstream consumers must opt in. See
 # `src/pir/mod_switch.rs` for the algorithm and noise-budget gate.
